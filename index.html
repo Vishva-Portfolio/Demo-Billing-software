@@ -129,42 +129,7 @@ function installPWA(){
     window._initAuthWatcher();
   });
 
-  window.saveToFirestore = async function() {
-    try {
-      await _db.collection("sivasakthi").doc("maindb").set({
-        companies: db.companies,
-        products:  db.products,
-        shops:     db.shops,
-        staffList: db.staffList||[],
-        preorders: db.preorders||[],
-        updatedAt: new Date().toISOString()
-      });
-    } catch(e) {
-      console.warn("Firestore save failed:", e.message);
-      document.getElementById('db-status').textContent = '🔴 Sync Error';
-    }
-  };
-
-  window.loadFromFirestore = async function() {
-    try {
-      const snap = await _db.collection("sivasakthi").doc("maindb").get();
-      if (snap.exists) {
-        const data = snap.data();
-        if (data.companies && data.companies.length) db.companies = data.companies;
-        if (data.products  && data.products.length)  db.products  = data.products;
-        if (data.shops     && data.shops.length)     db.shops     = data.shops;
-        if (data.staffList && data.staffList.length)  db.staffList = data.staffList;
-        if (data.preorders && data.preorders.length)  db.preorders = data.preorders;
-      }
-      document.getElementById('db-status').textContent = '🟢 Cloud Sync ON';
-    } catch(e) {
-      console.warn("Firestore load failed:", e.message);
-      document.getElementById('db-status').textContent = '🔴 DB Error: ' + e.code;
-    }
-    const now = new Date();
-    document.getElementById('chartMonth').value = `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}`;
-    renderDash(); renderComps(); renderShops(); renderStaffTab(); renderPoList();
-  };
+  // saveToFirestore and loadFromFirestore are defined at the bottom of the file
 </script>
 <style>
 /* ─── EXTRA v23 ─── */
@@ -2643,6 +2608,7 @@ async function tryLogin(){
   // On success, onAuthStateChanged fires showAppPage automatically
 }
 
+// seedData() only called as fallback inside loadFromFirestore when cloud is empty
 function seedData(){
   db.companies = [
     {id:'c1',name:'Samsung Electronics',desc:'Mobiles & Electronics',totalPurchased:500000,totalPaid:320000},
@@ -2680,7 +2646,7 @@ function seedData(){
     }
   ];
 }
-seedData();
+// (seedData is called only as fallback in loadFromFirestore)
 
 // ══════════════════════════════════════════
 // UTILS
@@ -5217,7 +5183,7 @@ function saveSale(){
     payMethod:selPayMethod,
     balance:finalBalance,
     discount:discountInfo,
-    deliveryCharge:deliveryCharge>0?deliveryCharge:undefined,
+    deliveryCharge:deliveryCharge>0?deliveryCharge:0,
     notes:billNotes||'',
     payments:paid>0?[{id:uid(),date:saleDate,amount:paid,method:selPayMethod}]:[]
   };
@@ -9004,51 +8970,106 @@ function shareOnWhatsApp(shopId, sessId) {
 }
 
 // ══════════════════════════════════════════
-// CONSOLIDATED Firestore Save (with expenses + offline queue)
+// FIRESTORE SAVE — 3-doc split to stay under 1MB limit
+//   maindb     → companies, staffList, preorders, expenses
+//   productsdb → products (photos stripped — base64 bloats the doc)
+//   shopsdb    → shops + all sessions/bills/payments
+// sanitizeForFirestore() removes all undefined values before save
 // ══════════════════════════════════════════
+function sanitizeForFirestore(obj) {
+  // Firestore rejects any field with value `undefined` — deep-strip them all
+  return JSON.parse(JSON.stringify(obj, (key, val) => val === undefined ? null : val));
+}
+
 window.saveToFirestore = async function() {
   if (!_isOnline) {
     _offlineQueue.push(Date.now());
     document.getElementById('db-status').textContent = '🟠 Queued (offline)';
     return;
   }
+  if (!window._currentUser) {
+    _offlineQueue.push(Date.now());
+    document.getElementById('db-status').textContent = '🟠 Waiting for auth…';
+    return;
+  }
   try {
-    await _db.collection("sivasakthi").doc("maindb").set({
-      companies: db.companies,
-      products:  db.products,
-      shops:     db.shops,
-      staffList: db.staffList || [],
-      preorders: db.preorders || [],
-      expenses:  db.expenses  || [],
-      updatedAt: new Date().toISOString()
-    });
+    // Strip base64 photos — they push the doc over 1MB fast
+    const productsNoPhoto = (db.products || []).map(({ photo, ...rest }) => rest);
+
+    const col = _db.collection("sivasakthi");
+    await Promise.all([
+      col.doc("maindb").set(sanitizeForFirestore({
+        companies: db.companies || [],
+        staffList: db.staffList || [],
+        preorders: db.preorders || [],
+        expenses:  db.expenses  || [],
+        updatedAt: new Date().toISOString()
+      })),
+      col.doc("productsdb").set(sanitizeForFirestore({
+        products:  productsNoPhoto,
+        updatedAt: new Date().toISOString()
+      })),
+      col.doc("shopsdb").set(sanitizeForFirestore({
+        shops:     db.shops || [],
+        updatedAt: new Date().toISOString()
+      }))
+    ]);
     document.getElementById('db-status').textContent = '🟢 Cloud Sync ON';
   } catch(e) {
     console.warn("Firestore save failed:", e.message);
-    document.getElementById('db-status').textContent = '🔴 Sync Error';
+    document.getElementById('db-status').textContent = '🔴 Sync Error: ' + e.message;
+    toast('⚠️ Cloud save failed: ' + e.message, 'err');
   }
 };
 
 // ══════════════════════════════════════════
-// CONSOLIDATED Firestore Load (with expenses + notifications)
+// FIRESTORE LOAD — reads all 3 docs in parallel
+// seedData() only runs if cloud is completely empty (first install)
 // ══════════════════════════════════════════
 window.loadFromFirestore = async function() {
+  let loadedAnyData = false;
   try {
-    const snap = await _db.collection("sivasakthi").doc("maindb").get();
-    if (snap.exists) {
-      const data = snap.data();
-      if (data.companies && data.companies.length) db.companies = data.companies;
-      if (data.products  && data.products.length)  db.products  = data.products;
-      if (data.shops     && data.shops.length)     db.shops     = data.shops;
-      if (data.staffList && data.staffList.length) db.staffList = data.staffList;
-      if (data.preorders && data.preorders.length) db.preorders = data.preorders;
-      if (data.expenses  && data.expenses.length)  db.expenses  = data.expenses;
+    const col = _db.collection("sivasakthi");
+    const [mainSnap, prodSnap, shopsSnap] = await Promise.all([
+      col.doc("maindb").get(),
+      col.doc("productsdb").get(),
+      col.doc("shopsdb").get()
+    ]);
+
+    if (mainSnap.exists) {
+      const d = mainSnap.data();
+      if (d.companies && d.companies.length) { db.companies = d.companies; loadedAnyData = true; }
+      if (d.staffList && d.staffList.length)   db.staffList = d.staffList;
+      if (d.preorders && d.preorders.length)   db.preorders = d.preorders;
+      if (d.expenses  && d.expenses.length)    db.expenses  = d.expenses;
+      // Legacy: old single-doc had products & shops inside maindb
+      if (d.products && d.products.length && !prodSnap.exists)  { db.products = d.products; loadedAnyData = true; }
+      if (d.shops    && d.shops.length    && !shopsSnap.exists) { db.shops    = d.shops;    loadedAnyData = true; }
     }
+    if (prodSnap.exists) {
+      const d = prodSnap.data();
+      if (d.products && d.products.length) {
+        // Re-attach locally cached photos (not stored in cloud)
+        const localPhotoMap = {};
+        (db.products || []).forEach(p => { if (p.photo) localPhotoMap[p.id] = p.photo; });
+        db.products = d.products.map(p => localPhotoMap[p.id] ? { ...p, photo: localPhotoMap[p.id] } : p);
+        loadedAnyData = true;
+      }
+    }
+    if (shopsSnap.exists) {
+      const d = shopsSnap.data();
+      if (d.shops && d.shops.length) { db.shops = d.shops; loadedAnyData = true; }
+    }
+
     document.getElementById('db-status').textContent = '🟢 Cloud Sync ON';
   } catch(e) {
     console.warn("Firestore load failed:", e.message);
-    document.getElementById('db-status').textContent = '🔴 DB Error: ' + e.code;
+    document.getElementById('db-status').textContent = '🔴 DB Error: ' + e.message;
   }
+
+  // Only seed demo data on a completely fresh install with no cloud data
+  if (!loadedAnyData) seedData();
+
   const now = new Date();
   document.getElementById('chartMonth').value = `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}`;
   const cfYear = document.getElementById('cashflowYear');
